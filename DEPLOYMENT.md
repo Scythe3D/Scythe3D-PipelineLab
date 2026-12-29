@@ -105,3 +105,9 @@ flyctl deploy --image <previous-image> -a scythe3d-pipelinelab
 - Remaining risk: pipeline execution shares the API process — acceptable for a
   portfolio workload; move execution to an isolated worker if exposed publicly
   at scale.
+
+## Production hosting (serv00)
+
+This app is served in production from a shared serv00.com account (free tier, no payment method) at `https://<login>.serv00.net/pipelinelab/`. All three Scythe3D apps run inside one gateway process that mounts this backend under `/pipelinelab`; see the `serv00-gateway` bundle README for the full setup, updates, and backup procedure. Persistent data lives under `~/scythe3d/data/` on the serv00 account.
+
+The Docker/Fly.io instructions above remain valid alternative deployment paths.
