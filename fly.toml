@@ -1,0 +1,28 @@
+app = "scythe3d-pipelinelab"
+primary_region = "ord"
+
+[build]
+  dockerfile = "Dockerfile"
+
+[env]
+  PIPELINELAB_DATA_DIRECTORY = "/data"
+  PIPELINELAB_DATABASE_URL = "sqlite:////data/pipelinelab.db"
+  PIPELINELAB_FRONTEND_DIST = "/app/frontend_dist"
+  PIPELINELAB_COOKIE_SECURE = "true"
+  PIPELINELAB_CORS_ORIGINS = ""
+  PIPELINELAB_LOG_LEVEL = "INFO"
+
+[[mounts]]
+  source = "pipelinelab_data"
+  destination = "/data"
+
+[http_service]
+  internal_port = 8000
+  force_https = true
+  auto_stop_machines = "stop"
+  auto_start_machines = true
+  min_machines_running = 0
+
+[[vm]]
+  size = "shared-cpu-1x"
+  memory = "512mb"
