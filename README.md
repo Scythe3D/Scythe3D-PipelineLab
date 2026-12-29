@@ -64,3 +64,7 @@ See `docs/TESTING.md` for details.
 - `docs/TESTING.md` — backend, frontend, and E2E tests.
 - `docs/SECURITY.md` — local security and data-handling notes.
 - `docs/LIMITATIONS.md` — current milestone limitations.
+
+## Accounts, security, and deployment
+
+The app requires sign-in: visitors can use the instant demo workspace or create an account. All user data is isolated per account on the server. See [DEPLOYMENT.md](DEPLOYMENT.md) for production deployment, environment variables, backups, and operations.
