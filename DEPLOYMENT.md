@@ -48,6 +48,12 @@ See `.env.example`. Key production settings:
 | `PIPELINELAB_CORS_ORIGINS` | Comma-separated extra origins; empty = same-origin only |
 | `PIPELINELAB_RUN_TIMEOUT_SECONDS` | Per-run execution timeout (default 300) |
 | `PIPELINELAB_MAX_UPLOAD_SIZE_BYTES` / `PIPELINELAB_MAX_DATASET_ROWS` | Upload limits |
+| `PIPELINELAB_MAX_DATASETS_PER_USER` / `PIPELINELAB_MAX_USER_STORAGE_BYTES` / `PIPELINELAB_MAX_TOTAL_STORAGE_BYTES` | Storage quotas (0 disables) |
+| `PIPELINELAB_MAX_RUNS_PER_USER` / `PIPELINELAB_MAX_QUEUED_RUNS` | Run history cap and queue depth |
+| `PIPELINELAB_RUN_RETENTION_DAYS` / `PIPELINELAB_TMP_MAX_AGE_HOURS` | Retention windows |
+| `PIPELINELAB_UPLOAD_RATE_LIMIT_PER_HOUR` / `PIPELINELAB_RUN_RATE_LIMIT_PER_HOUR` / `PIPELINELAB_AUTH_RATE_LIMIT` | Rate limits (0 disables) |
+
+Maintenance: `python -m app.maintenance --cleanup [--dry-run] [--json]` from `backend/` runs the same idempotent retention job used in tests — schedule it with a systemd timer or cron.
 
 No API keys or third-party secrets are required.
 

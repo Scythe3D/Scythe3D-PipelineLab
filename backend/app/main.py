@@ -9,14 +9,16 @@ from app.core.config import Settings, get_settings
 from app.core.logging import configure_logging
 from app.core.middleware import RequestIDMiddleware, SecurityHeadersMiddleware
 from app.database.session import init_db
-from app.services.runs import recover_interrupted_runs
 from app.services.errors import (
     DatasetFileError,
     DatasetNotFoundError,
     DatasetValidationError,
+    RunQueueFullError,
+    StorageQuotaError,
     UploadTooLargeError,
     WorksheetSelectionRequired,
 )
+from app.services.runs import recover_interrupted_runs, start_dispatcher
 
 
 def create_app() -> FastAPI:
@@ -27,6 +29,7 @@ def create_app() -> FastAPI:
     async def lifespan(_: FastAPI):
         init_db()
         recover_interrupted_runs()
+        start_dispatcher(settings)
         yield
 
     app = FastAPI(title=settings.app_name, version=settings.app_version, lifespan=lifespan)
@@ -70,6 +73,14 @@ def create_app() -> FastAPI:
     @app.exception_handler(DatasetFileError)
     async def dataset_file_handler(request: Request, exc: DatasetFileError):
         return JSONResponse(status_code=500, content={"detail": str(exc)})
+
+    @app.exception_handler(StorageQuotaError)
+    async def storage_quota_handler(request: Request, exc: StorageQuotaError):
+        return JSONResponse(status_code=413, content={"detail": str(exc)})
+
+    @app.exception_handler(RunQueueFullError)
+    async def run_queue_full_handler(request: Request, exc: RunQueueFullError):
+        return JSONResponse(status_code=429, content={"detail": str(exc)})
 
     @app.get("/api", include_in_schema=False)
     def api_root() -> dict[str, str]:

@@ -15,13 +15,15 @@ import pytest
 from fastapi.testclient import TestClient
 from sqlalchemy.orm import Session
 
-from app.api.routes import auth as auth_routes
+from app.core import ratelimit
 from app.core.config import get_settings
 from app.database.session import SessionLocal, init_db
 from app.main import create_app
 from app.models import AuthSession, Dataset, Pipeline, PipelineRun, User
+from app.services.runs import start_dispatcher
 
 init_db()
+start_dispatcher(get_settings())
 
 
 @pytest.fixture(autouse=True)
@@ -48,7 +50,7 @@ def clean_state():
                     shutil.rmtree(child, ignore_errors=True)
                 elif child.is_file():
                     child.unlink(missing_ok=True)
-    auth_routes._attempts.clear()
+    ratelimit.limiter.reset()
     yield
 
 

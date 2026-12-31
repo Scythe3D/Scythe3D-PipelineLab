@@ -3,7 +3,7 @@ from pathlib import Path
 from fastapi import APIRouter, Depends, File, Form, HTTPException, UploadFile
 from sqlalchemy.orm import Session
 
-from app.api.deps import get_current_user, require_dataset_access
+from app.api.deps import check_rate_limit, get_current_user, require_dataset_access
 from app.core.config import Settings, get_settings
 from app.database.session import get_db
 from app.models.dataset import Dataset
@@ -35,6 +35,7 @@ async def upload_dataset(
     if Path(filename).suffix.lower() not in _SUPPORTED_EXTENSIONS:
         raise HTTPException(status_code=400, detail="Unsupported file type. Upload a .csv or .xlsx file.")
 
+    check_rate_limit("upload", user.id, settings.upload_rate_limit_per_hour, 3600)
     service = DatasetService(settings)
     temp_path = None
     try:

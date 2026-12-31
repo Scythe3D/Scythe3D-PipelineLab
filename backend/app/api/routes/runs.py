@@ -2,7 +2,7 @@ from fastapi import APIRouter, Depends, HTTPException
 from fastapi.responses import FileResponse
 from sqlalchemy.orm import Session
 
-from app.api.deps import get_current_user, require_pipeline_access, require_run_access
+from app.api.deps import check_rate_limit, get_current_user, require_pipeline_access, require_run_access
 from app.core.config import Settings, get_settings
 from app.database.session import get_db
 from app.models.pipeline import Pipeline
@@ -28,6 +28,7 @@ def create_run(
     db: Session = Depends(get_db),
     settings: Settings = Depends(get_settings),
 ):
+    check_rate_limit("run", user.id, settings.run_rate_limit_per_hour, 3600)
     try:
         run = _service(settings).create_run(
             db, pipeline_id, target_node_id=payload.target_node_id, owner_id=user.id

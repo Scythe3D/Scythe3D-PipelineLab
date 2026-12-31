@@ -8,10 +8,12 @@ import sys
 import threading
 import time
 import uuid
+from collections import deque
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
+from sqlalchemy import update
 from sqlalchemy.orm import Session
 
 from app.core.config import Settings
@@ -38,34 +40,112 @@ class RunConflictError(Exception):
 
 
 class ExecutionManager:
+    """Bounded run queue with a single active subprocess.
+
+    ``submit`` either reserves the active slot ("start"), enqueues the run
+    ("queued"), or reports the queue is full ("full"). A single dispatcher
+    thread promotes queued runs to active as slots free up.
+    """
+
     def __init__(self) -> None:
         self._lock = threading.Lock()
+        self._cv = threading.Condition(self._lock)
         self._processes: dict[str, subprocess.Popen[bytes]] = {}
+        self._active_run_id: str | None = None
+        self._queue: deque[str] = deque()
 
-    def try_start(self, run_id: str, process: subprocess.Popen[bytes]) -> bool:
+    def submit(self, run_id: str, max_queued: int) -> str:
+        with self._cv:
+            if self._active_run_id is None:
+                self._active_run_id = run_id
+                return "start"
+            if len(self._queue) >= max_queued:
+                return "full"
+            self._queue.append(run_id)
+            return "queued"
+
+    def queue_depth(self) -> int:
         with self._lock:
-            if self._processes:
-                return False
+            return len(self._queue)
+
+    def activate(self, run_id: str, process: subprocess.Popen[bytes]) -> None:
+        with self._cv:
             self._processes[run_id] = process
-            return True
+            self._active_run_id = run_id
 
     def finish(self, run_id: str) -> None:
-        with self._lock:
+        with self._cv:
             self._processes.pop(run_id, None)
+            if self._active_run_id == run_id:
+                self._active_run_id = None
+            self._cv.notify_all()
 
     def get(self, run_id: str) -> subprocess.Popen[bytes] | None:
         with self._lock:
             return self._processes.get(run_id)
 
+    def notify(self) -> None:
+        with self._cv:
+            self._cv.notify_all()
+
+    def wait_for_work(self, timeout: float = 30.0) -> str | None:
+        """Block until a queued run can be promoted; reserves the active slot."""
+        with self._cv:
+            while True:
+                if self._active_run_id is None and self._queue:
+                    run_id = self._queue.popleft()
+                    self._active_run_id = run_id
+                    return run_id
+                self._cv.wait(timeout=timeout)
+
+    def release_reservation(self, run_id: str) -> None:
+        with self._cv:
+            if self._active_run_id == run_id and run_id not in self._processes:
+                self._active_run_id = None
+                self._cv.notify_all()
+
+    def remove_queued(self, run_id: str) -> bool:
+        with self._cv:
+            try:
+                self._queue.remove(run_id)
+                return True
+            except ValueError:
+                return False
+
     def cancel(self, run_id: str) -> bool:
         process = self.get(run_id)
-        if process is None:
-            return False
-        _terminate_process_tree(process)
-        return True
+        if process is not None:
+            _terminate_process_tree(process)
+            return True
+        return self.remove_queued(run_id)
 
 
 MANAGER = ExecutionManager()
+_dispatcher_started = False
+_dispatcher_lock = threading.Lock()
+
+
+def start_dispatcher(settings: Settings) -> None:
+    """Start the background thread that promotes queued runs to running."""
+    global _dispatcher_started
+    with _dispatcher_lock:
+        if _dispatcher_started:
+            return
+        _dispatcher_started = True
+    service = RunService(settings)
+    threading.Thread(target=_dispatch_loop, args=(service,), daemon=True).start()
+
+
+def _dispatch_loop(service: RunService) -> None:
+    while True:
+        run_id = MANAGER.wait_for_work()
+        if run_id is None:
+            continue
+        try:
+            service._promote(run_id)
+        except Exception:
+            MANAGER.release_reservation(run_id)
+            MANAGER.notify()
 
 
 def _terminate_process_tree(process: subprocess.Popen[bytes]) -> None:
@@ -145,9 +225,13 @@ class RunService:
         return bindings
 
     def create_run(self, db: Session, pipeline_id: str, *, target_node_id: str | None = None, owner_id: str | None = None) -> PipelineRun:
+        from app.services.quotas import check_run_quota
+        from app.services.errors import RunQueueFullError
+
         pipeline = db.get(Pipeline, pipeline_id)
         if pipeline is None or (owner_id is not None and pipeline.owner_id != owner_id):
             raise RunNotFoundError(f"Pipeline not found: {pipeline_id}")
+        check_run_quota(db, self.settings, owner_id)
         graph = PipelineGraph.model_validate(json.loads(pipeline.graph_json))
         bindings = self._dataset_bindings(db, graph, owner_id=owner_id)
         run_id = str(uuid.uuid4())
@@ -157,14 +241,13 @@ class RunService:
             owner_id=pipeline.owner_id,
             pipeline_id=pipeline.id,
             pipeline_name=pipeline.name,
-            status="running",
+            status="queued",
             graph_version=graph.version,
             graph_hash=pipeline.graph_hash,
             graph_json=pipeline.graph_json,
             settings_json=json.dumps(self._settings_payload(), sort_keys=True),
             dataset_bindings_json=json.dumps(bindings, sort_keys=True),
             target_node_id=target_node_id,
-            started_at=now,
             created_at=now,
         )
         db.add(run)
@@ -191,6 +274,27 @@ class RunService:
         job_path = run_dir / "job.json"
         job_path.write_text(json.dumps(job), encoding="utf-8")
 
+        action = MANAGER.submit(run_id, self.settings.max_queued_runs)
+        if action == "full":
+            db.delete(run)
+            db.commit()
+            shutil.rmtree(run_dir, ignore_errors=True)
+            raise RunQueueFullError("Pipeline run queue is full. Wait for a running or queued run to finish.")
+        if action == "start":
+            try:
+                self._launch(run_id)
+            except Exception:
+                MANAGER.release_reservation(run_id)
+                MANAGER.notify()
+                raise
+        else:
+            MANAGER.notify()
+        db.refresh(run)
+        return run
+
+    def _spawn_process(self, run_id: str) -> subprocess.Popen[bytes]:
+        run_dir = run_directory(self.settings, run_id)
+        job_path = run_dir / "job.json"
         backend_root = Path(__file__).resolve().parents[2]
         stdout_path = run_dir / "worker.stdout.log"
         stderr_path = run_dir / "worker.stderr.log"
@@ -199,7 +303,7 @@ class RunService:
         env = dict(os.environ)
         env["PYTHONPATH"] = str(backend_root)
         try:
-            process = subprocess.Popen(
+            return subprocess.Popen(
                 [sys.executable, "-m", "app.pipeline.worker", str(job_path)],
                 cwd=str(backend_root),
                 env=env,
@@ -209,25 +313,38 @@ class RunService:
         finally:
             stdout_handle.close()
             stderr_handle.close()
-        if not MANAGER.try_start(run_id, process):
-            _terminate_process_tree(process)
-            db.delete(run)
+
+    def _launch(self, run_id: str) -> None:
+        """Spawn the worker for a queued-or-claimed run and start monitoring."""
+        db = SessionLocal()
+        try:
+            run = db.get(PipelineRun, run_id)
+            if run is None or run.status not in {"queued", "running"}:
+                MANAGER.release_reservation(run_id)
+                return
+            try:
+                process = self._spawn_process(run_id)
+            except Exception as exc:
+                run.status = "failed"
+                run.error = f"Worker failed to start: {exc}"
+                run.finished_at = _utc_now()
+                db.commit()
+                MANAGER.release_reservation(run_id)
+                MANAGER.notify()
+                return
+            MANAGER.activate(run_id, process)
+            run.status = "running"
+            run.worker_pid = process.pid
+            run.worker_started_at = _utc_now()
+            run.started_at = run.started_at or _utc_now()
             db.commit()
-            shutil.rmtree(run_dir, ignore_errors=True)
-            raise RunConflictError("Another pipeline run is already active.")
-        run.worker_pid = process.pid
-        run.worker_started_at = _utc_now()
-        db.commit()
-        threading.Thread(target=self._wait_for_run, args=(run_id, process.pid), daemon=True).start()
-        db.refresh(run)
-        return run
+            threading.Thread(target=self._wait_for_run, args=(run_id, process.pid), daemon=True).start()
+        finally:
+            db.close()
 
     def _wait_for_run(self, run_id: str, pid: int) -> None:
         db = SessionLocal()
         try:
-            run = db.get(PipelineRun, run_id)
-            if run is None:
-                return
             process = MANAGER.get(run_id)
             timed_out = False
             try:
@@ -296,12 +413,37 @@ class RunService:
                     shutil.move(str(item), str(final_artifacts / item.name))
         shutil.rmtree(staging_dir, ignore_errors=True)
 
+    def _promote(self, run_id: str) -> None:
+        """Claim a queued run (queued→running) and launch its worker."""
+        db = SessionLocal()
+        try:
+            claimed = db.execute(
+                update(PipelineRun)
+                .where(PipelineRun.id == run_id, PipelineRun.status == "queued")
+                .values(status="running")
+            ).rowcount
+            db.commit()
+            if claimed != 1:
+                MANAGER.release_reservation(run_id)
+                MANAGER.notify()
+                return
+        finally:
+            db.close()
+        self._launch(run_id)
+
     def cancel_run(self, db: Session, run_id: str) -> PipelineRun:
         run = self.get_run(db, run_id)
         if run.status in TERMINAL_STATUSES:
             return run
         if run.status not in ACTIVE_STATUSES:
             raise RunConflictError(f"Run cannot be cancelled from status '{run.status}'.")
+        if run.status == "queued":
+            run.status = "cancelled"
+            run.error = "Run cancelled by user before it started."
+            run.finished_at = _utc_now()
+            db.commit()
+            MANAGER.remove_queued(run_id)
+            return run
         run.status = "cancelling"
         db.commit()
         MANAGER.cancel(run_id)

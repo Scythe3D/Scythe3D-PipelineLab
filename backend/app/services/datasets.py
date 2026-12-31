@@ -291,6 +291,10 @@ class DatasetService:
         if not temp_path.exists():
             raise DatasetFileError("Uploaded temporary file is missing.")
 
+        from app.services.quotas import check_upload_quota
+
+        check_upload_quota(db, self.settings, owner_id, temp_path.stat().st_size)
+
         if suffix == ".csv":
             df, encoding, delimiter, warnings = _load_csv(temp_path)
             file_format = "csv"

@@ -1,11 +1,9 @@
 import secrets
-import time
-from collections import defaultdict, deque
 
 from fastapi import APIRouter, Depends, HTTPException, Request, Response
 from sqlalchemy.orm import Session
 
-from app.api.deps import SESSION_COOKIE, get_current_user, get_db
+from app.api.deps import SESSION_COOKIE, check_rate_limit, get_current_user, get_db
 from app.core.config import Settings, get_settings
 from app.models.user import User
 from app.schemas.auth import Credentials, UserOut
@@ -13,22 +11,12 @@ from app.services import auth as auth_service
 
 router = APIRouter()
 
-_RATE_LIMIT = 10
-_RATE_WINDOW_SECONDS = 300
-_attempts: dict[str, deque[float]] = defaultdict(deque)
-
 _USERNAME_TAKEN = "Username is already taken."
 
 
-def _rate_limit(request: Request) -> None:
+def _rate_limit(request: Request, settings: Settings) -> None:
     ip = request.client.host if request.client else "unknown"
-    now = time.monotonic()
-    attempts = _attempts[ip]
-    while attempts and now - attempts[0] > _RATE_WINDOW_SECONDS:
-        attempts.popleft()
-    if len(attempts) >= _RATE_LIMIT:
-        raise HTTPException(status_code=429, detail="Too many attempts. Try again later.")
-    attempts.append(now)
+    check_rate_limit("auth", ip, settings.auth_rate_limit, settings.auth_rate_window_seconds)
 
 
 def _user_out(user: User) -> UserOut:
@@ -68,7 +56,7 @@ def register(
     db: Session = Depends(get_db),
     settings: Settings = Depends(get_settings),
 ) -> UserOut:
-    _rate_limit(request)
+    _rate_limit(request, settings)
     if auth_service.get_user_by_username(db, payload.username) is not None:
         raise HTTPException(status_code=409, detail=_USERNAME_TAKEN)
     user = auth_service.create_user(db, username=payload.username, password=payload.password)
@@ -86,7 +74,7 @@ def login(
     db: Session = Depends(get_db),
     settings: Settings = Depends(get_settings),
 ) -> UserOut:
-    _rate_limit(request)
+    _rate_limit(request, settings)
     user = auth_service.get_user_by_username(db, payload.username)
     if user is None or not auth_service.verify_password(payload.password, user.password_hash):
         raise HTTPException(status_code=401, detail="Invalid username or password.")
@@ -103,7 +91,7 @@ def demo(
     db: Session = Depends(get_db),
     settings: Settings = Depends(get_settings),
 ) -> UserOut:
-    _rate_limit(request)
+    _rate_limit(request, settings)
     username = f"guest-{secrets.token_hex(6)}"
     user = auth_service.create_user(
         db, username=username, password=secrets.token_urlsafe(24), is_guest=True
